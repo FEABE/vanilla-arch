@@ -8,10 +8,10 @@
 **직접 만져 보기:** [체험 페이지](https://chlehdwns.dev/tools/arch/) (JSON 을 고치면 바로 다시 그린다) · **CDN:** [cdn.chlehdwns.dev](https://cdn.chlehdwns.dev/#vanilla-arch)
 
 ```html
-<link rel="stylesheet" href="https://cdn.chlehdwns.dev/vanilla-arch@0.1.2/vanilla-arch.css"
-      integrity="sha384-Zh4zjq3uG4jMoI1Q7rtgILL0LuZ8NgSirPwlhpWmFhXDKDUYJV/YBxFdzl9neiU6" crossorigin="anonymous">
-<script src="https://cdn.chlehdwns.dev/vanilla-arch@0.1.2/vanilla-arch.min.js"
-        integrity="sha384-T/reUmzGBf43wKZbJ63QJgIcFrwUgvELlB1qpxI6JesdpoMpgQQIsKdQ3FG+oR2r" crossorigin="anonymous"></script>
+<link rel="stylesheet" href="https://cdn.chlehdwns.dev/vanilla-arch@0.1.3/vanilla-arch.css"
+      integrity="sha384-GtNSxIBN8+4J8NT/2zNsqx5HXK1uFPtzpmgzjboSiYaKrrhRPviYSPXMjwCmlNOY" crossorigin="anonymous">
+<script src="https://cdn.chlehdwns.dev/vanilla-arch@0.1.3/vanilla-arch.min.js"
+        integrity="sha384-Z7Z4ZKAzH6YstCvSIr21ZEqP/4QozQoslyNFuv2haRDeC4S//xFRD7HFCJAAFw/V" crossorigin="anonymous"></script>
 ```
 
 의존성 없이 직접 만든 도구 모음:
@@ -24,11 +24,12 @@
 ![예제 쇼핑몰 구성도, 어두운 테마](docs/shop-dark.png)
 
 - 구역 · 블록 · 연결선 · *시나리오*를 JSON 으로 적으면 입체로 그린다.
-- 시나리오는 경로를 따라 패킷을 움직인다 (요청/응답, 스트림, 신호, 차단, 알림, 배포).
+- 시나리오는 경로를 따라 패킷을 움직인다 (요청/응답, 스트림, 신호, 차단, 알림, 배포). 화면 주사율 그대로 움직이고,
+  패킷이 지나는 선은 은은하게 밝아진다.
 - 마우스를 올리면 말풍선, 누르면 `onSelect(node)`.
 - 밝게/어둡게 팔레트 내장. CSS 변수를 정의해 두면 그것을 읽는다.
 - 엄격한 CSP 에서도 동작: 인라인 스타일 · `eval` · `<style>` 주입 없음.
-- `toDataURL()` 로 PNG, `still: true` 로 인쇄용 정지 그림.
+- `toPNG()` / `download()` 로 원하는 배율의 PNG, `still: true` 로 인쇄용 정지 그림.
 
 ## 빠른 시작
 
@@ -54,7 +55,7 @@ fetch('my-system.json').then((r) => r.json()).then((data) => {
 ```
 
 **파일.** `vanilla-arch.js` 는 읽을 수 있는 원본, `vanilla-arch.min.js` 는 같은 라이브러리의 압축본이다
-(65 KB → 36 KB, gzip 20.2 KB → 13.6 KB). 운영에는 `.min.js` 를 쓰면 된다. 둘 다 같은 `VanillaArch` 를 만들고,
+(76 KB → 40 KB, gzip 24.3 KB → 15.3 KB). 운영에는 `.min.js` 를 쓰면 된다. 둘 다 같은 `VanillaArch` 를 만들고,
 같은 테스트 전체와 픽셀 단위 렌더 비교를 통과한다. `.min.js` 는 vanilla-kit 의 직접 만든 압축기로 만든다
 (`node scripts/build-min.js`, 제3자 도구 없음). `vanilla-arch.css` 는 어느 쪽이든 필요하다.
 
@@ -182,6 +183,8 @@ node examples/serve.mjs        # http://127.0.0.1:8080/examples/
 |---|---|---|
 | `onSelect(node)` | 없음 | 누르면 (휴대폰 탭 포함) 넘긴 노드 객체로 부른다 |
 | `still` | `false` | 움직이지 않는 한 장 (인쇄 · 내보내기) |
+| `maxFps` | 자동 | 초당 최대 장 수를 고정한다 (예: 배터리를 아끼려면 `30`). 없으면 화면 주사율(60 · 120 · 144Hz …)을 따르고, 프레임이 무겁거나 작은 터치 화면이면 30 으로 내린다 ([성능](#성능) 참고). 상한은 화면 프레임 단위로 지키므로 144Hz 에서 `30` 은 5장마다 한 번 (28.8fps) |
+| `flowHighlight` | `true` | 패킷이 지나는 선을 흐름 색으로 은은하게 밝힌다. `false` 면 끈다 |
 | `dpr` | `min(2, devicePixelRatio)` | 해상도 배율. 선명한 인쇄 그림이면 `2` |
 | `palette` | 없음 | `{ bg, panel, line, fg, muted, faint, accent, warm, c3, c4, c5, c6, c8 }`. 일부만 줘도 되고, CSS 색이면 무엇이든 된다. 다른 모든 것보다 먼저 |
 | `theme` | `"auto"` | `"light"` / `"dark"` 는 내장 팔레트를 고정한다. `"auto"` 는 `<html data-theme>` → `<html class="dark">` → `prefers-color-scheme` 순서로 따른다 |
@@ -196,10 +199,31 @@ node examples/serve.mjs        # http://127.0.0.1:8080/examples/
 |---|---|
 | `setScenario(id)` | 시나리오를 튼다. 없는 id 나 `''` 면 끈다 |
 | `select(id)` | 블록을 고른다 (누른 것과 같지만 `onSelect` 는 부르지 않는다). `null` 이면 해제 |
-| `toDataURL()` | `{ url, width, height, canvas }`. `url` 은 배경이 투명한 PNG, `width`/`height` 는 CSS px |
+| `toPNG(o?)` | PNG `Blob` 의 `Promise`. 임시 캔버스에 한 번 더 그린다 (아래) |
+| `download(name?, o?)` | `toPNG(o)` 를 파일로 저장한다 (이름이 `.png` 로 끝나지 않으면 붙인다). 같은 `Promise` 를 돌려준다 |
+| `toDataURL()` | `{ url, width, height, canvas }`: 보이는 캔버스 그대로. `url` 은 배경이 투명한 PNG, `width`/`height` 는 CSS px |
 | `destroy()` | 움직임을 멈추고 모든 관찰자 · 이벤트를 떼고, 캔버스 · 말풍선 · 화면 밖 그림을 지운다 |
 
 `VanillaArch` 에는 `version`, `ICONS`, `ICON_RULES`, `FLOW_KINDS`, `LIGHT`, `DARK` (고정됨), `iconOf(node, rules?)` 도 있다.
+
+### PNG 내보내기
+
+`toPNG(o)` 는 `still: true` 와 같은 방법으로 (고른 블록 · 마우스 올림 포함) 임시 캔버스에 한 번 더 그리고, PNG `Blob` 으로
+끝난다. 보이는 캔버스는 건드리지 않는다.
+
+| 옵션 | 기본값 | 뜻 |
+|---|---|---|
+| `scale` | `max(2, dpr)` | CSS 픽셀 하나에 그림 픽셀 몇 개. 그림이 `LIMITS.maxPixels` 와 한 변 16,384px 를 넘지 않게 필요하면 줄인다 |
+| `background` | 팔레트의 `bg` | CSS 색이면 무엇이든. `false` (또는 `'transparent'`) 면 투명 |
+| `packets` | `false` | `true` 면 지나가는 중인 패킷도 그린다. 기본은 구성도만 |
+
+```js
+// 구성도 배경을 깐 3배 그림 (예: 올리기)
+diagram.toPNG({ scale: 3 }).then((blob) => fetch('/upload', { method: 'POST', body: blob }));
+
+// 바로 파일로, 투명하게
+diagram.download('checkout-flow', { background: false });
+```
 
 ## 아이콘
 
@@ -247,7 +271,13 @@ VanillaArch.create(host, data, {
 ## 성능
 
 - **멈춘 층 캐시.** 격자 · 구역 · 선 · 블록 · 깃발 · 이름은 화면 밖 캔버스에 한 번 그려 둔다. 프레임마다 그 그림을 붙이고 패킷 · 도착 표시만 그린다. 크기 · 테마 · 마우스 올림 · 고름 · 시나리오가 바뀔 때만 다시 그린다.
-- **초당 30장.** `requestAnimationFrame` 을 쓰되 33ms 보다 가까운 프레임은 건너뛴다.
+- **프레임 속도.** 패킷은 흐른 시간만큼 움직이므로 속도가 프레임 속도와 상관없다. 기본은 화면 프레임마다 그린다
+  (60 · 120 · 144Hz …). 프레임마다 든 시간과 놓친 화면 프레임을 재서, 한 프레임이 화면 간격의 절반을 넘거나 화면 프레임을
+  1/5 넘게 놓치는 상태가 2초 이어지면 초당 30장으로 내린다. 가벼운 프레임이 4초 이어지면 다시 올리고, 돌아올 때마다 두 배 더
+  기다리므로 오르내림을 반복하지 않는다. 휴대폰 (굵은 포인터 + 짧은 변이 600px 보다 작은 화면) 은 30장 고정.
+  `maxFps` 를 주면 그 상한으로 고정한다. 상한은 화면 프레임 단위로 세므로 간격이 고르다 (60Hz 는 2장마다, 144Hz 는 5장마다).
+  패킷 꼬리는 지난 프레임이 아니라 지나온 길 위 거리로 재므로 어느 주사율에서도 모양이 같다.
+- **움직이는 것이 없으면 안 그림.** 패킷 · 도착 표시가 하나도 없으면 프레임을 다시 그리지 않는다.
 - **쉬기.** 18초 동안 입력이나 시나리오 바꿈이 없으면 패킷을 지우고 멈춘다. 마우스 올림 · 누르기 · 터치 · 화면에 다시 들어옴 · 탭으로 돌아옴이 있으면 다시 움직인다.
 - **안 보이면 멈춤.** `IntersectionObserver` (화면 밖) 와 `visibilitychange` (숨은 탭) 로 멈춘다.
 - **움직임 줄이기.** `prefers-reduced-motion: reduce` (또는 `still: true`) 면 움직이지 않고, 시나리오 경로만 화살표로 보여 준다.
@@ -274,7 +304,9 @@ Canvas 2D (`ellipse`, `arcTo`), `MutationObserver`, `Math.hypot` 이 있는 요�
 node --test
 ```
 
-테스트는 의존성이 없다. `validate`, `iconOf`, 캔버스 크기 제한, 일반 스크립트 · CommonJS 로 불러오기를 확인한다.
+테스트는 의존성이 없다. `validate`, `iconOf`, 캔버스 크기 제한, 일반 스크립트 · CommonJS 로 불러오기, 가짜 시계로 본
+프레임 속도 조절 (60 · 144Hz, 상한, 내렸다 다시 올리기, 꼬리), 작은 가짜 브라우저(`test/helpers/fakedom.js`)에서 돌린
+`create()` (움직임 루프, 마우스 올림, 흐름 강조, `toPNG()` · `download()`) 를 확인한다.
 `test/min.test.js` 는 테스트 전체를 `vanilla-arch.min.js` 로 한 번 더 돌리고(`VANILLA_ARCH_MIN=1 node --test` 는 그것만),
 옆에 vanilla-kit 이 있으면(또는 `VANILLA_KIT`) `.min.js` 가 최신인지 확인한다. 변경 내역은 [CHANGELOG.md](CHANGELOG.md).
 

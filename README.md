@@ -8,10 +8,10 @@ One hand-written JavaScript file plus a small stylesheet: no dependencies, no bu
 **Try it:** [live playground](https://chlehdwns.dev/tools/arch/) (edit JSON, watch it redraw) · **CDN:** [cdn.chlehdwns.dev](https://cdn.chlehdwns.dev/#vanilla-arch)
 
 ```html
-<link rel="stylesheet" href="https://cdn.chlehdwns.dev/vanilla-arch@0.1.2/vanilla-arch.css"
-      integrity="sha384-Zh4zjq3uG4jMoI1Q7rtgILL0LuZ8NgSirPwlhpWmFhXDKDUYJV/YBxFdzl9neiU6" crossorigin="anonymous">
-<script src="https://cdn.chlehdwns.dev/vanilla-arch@0.1.2/vanilla-arch.min.js"
-        integrity="sha384-T/reUmzGBf43wKZbJ63QJgIcFrwUgvELlB1qpxI6JesdpoMpgQQIsKdQ3FG+oR2r" crossorigin="anonymous"></script>
+<link rel="stylesheet" href="https://cdn.chlehdwns.dev/vanilla-arch@0.1.3/vanilla-arch.css"
+      integrity="sha384-GtNSxIBN8+4J8NT/2zNsqx5HXK1uFPtzpmgzjboSiYaKrrhRPviYSPXMjwCmlNOY" crossorigin="anonymous">
+<script src="https://cdn.chlehdwns.dev/vanilla-arch@0.1.3/vanilla-arch.min.js"
+        integrity="sha384-Z7Z4ZKAzH6YstCvSIr21ZEqP/4QozQoslyNFuv2haRDeC4S//xFRD7HFCJAAFw/V" crossorigin="anonymous"></script>
 ```
 
 Part of a small family of zero-dependency, hand-written tools:
@@ -24,11 +24,12 @@ Part of a small family of zero-dependency, hand-written tools:
 ![Example shop diagram, dark theme](docs/shop-dark.png)
 
 - You describe zones, blocks, edges and *scenarios* in JSON; the library draws them in an isometric view.
-- Scenarios animate packets along paths (requests and responses, streams, signals, blocked calls, alerts, deploys).
+- Scenarios animate packets along paths (requests and responses, streams, signals, blocked calls, alerts, deploys),
+  at your display's refresh rate, and the edge a packet travels on glows faintly.
 - Hover shows a tooltip, click calls your `onSelect(node)`.
 - Light and dark palettes are built in. It also reads your CSS custom properties when you define them.
 - It works under a strict Content Security Policy: no inline styles, no `eval`, no injected `<style>`.
-- `toDataURL()` exports a PNG, and `still: true` renders a static image for print.
+- `toPNG()` / `download()` export a PNG at any scale, and `still: true` renders a static image for print.
 
 ## Quick start
 
@@ -54,7 +55,7 @@ fetch('my-system.json').then((r) => r.json()).then((data) => {
 ```
 
 **Files.** `vanilla-arch.js` is the readable source; `vanilla-arch.min.js` is the same library minified
-(36 KB instead of 65 KB; 13.6 KB instead of 20.2 KB gzipped) — use it in production. Both define the same `VanillaArch` and pass the
+(40 KB instead of 76 KB; 15.3 KB instead of 24.3 KB gzipped) — use it in production. Both define the same `VanillaArch` and pass the
 same test suite and a pixel-for-pixel render comparison. The `.min.js` is built with the hand-written minifier from
 vanilla-kit (`node scripts/build-min.js`), no third-party tools. `vanilla-arch.css` is needed with either.
 
@@ -182,6 +183,8 @@ gets a lower pixel ratio; a drawing whose coordinates span too far gets a cell s
 |---|---|---|
 | `onSelect(node)` | none | called on click or tap with the node object you passed in |
 | `still` | `false` | no animation; draws one static frame (for print or export) |
+| `maxFps` | automatic | at most this many frames per second, fixed (for example `30` to save battery). Without it, the diagram follows the display (60, 120, 144 Hz …) and drops to 30 when frames run slow or on a small touch screen (see [Performance](#performance)). A cap is kept in whole display frames, so `30` on a 144 Hz display draws every 5th frame (28.8 fps). |
+| `flowHighlight` | `true` | the edge a packet is travelling on glows faintly in the flow's color. `false` turns that off. |
 | `dpr` | `min(2, devicePixelRatio)` | backing-store scale, for example `2` for crisp print images |
 | `palette` | none | `{ bg, panel, line, fg, muted, faint, accent, warm, c3, c4, c5, c6, c8 }`, any subset, any CSS color. It overrides everything else. |
 | `theme` | `"auto"` | `"light"` or `"dark"` forces a built-in palette. `"auto"` follows `<html data-theme>`, then `<html class="dark">`, then `prefers-color-scheme`. |
@@ -196,10 +199,31 @@ gets a lower pixel ratio; a drawing whose coordinates span too far gets a cell s
 |---|---|
 | `setScenario(id)` | plays a scenario. An unknown id or `''` clears it. |
 | `select(id)` | highlights a block (the same as a click, without `onSelect`). `null` clears it. |
-| `toDataURL()` | `{ url, width, height, canvas }`. `url` is a PNG with a transparent background, and `width`/`height` are in CSS px. |
+| `toPNG(o?)` | a `Promise` of a PNG `Blob`, drawn once more into a temporary canvas (see below) |
+| `download(name?, o?)` | `toPNG(o)` saved as a file (`.png` is added when the name does not end with it). Returns the same `Promise`. |
+| `toDataURL()` | `{ url, width, height, canvas }`: the visible canvas as it is. `url` is a PNG with a transparent background, and `width`/`height` are in CSS px. |
 | `destroy()` | stops the animation, disconnects every observer and listener, and removes the canvas, tooltip and offscreen cache |
 
 `VanillaArch` also exposes `version`, `ICONS`, `ICON_RULES`, `FLOW_KINDS`, `LIGHT`, `DARK` (frozen) and `iconOf(node, rules?)`.
+
+### PNG export
+
+`toPNG(o)` draws the diagram once more, the way `still: true` draws it (selection and hover included), into a
+temporary canvas, and resolves to a PNG `Blob`. It does not touch the visible canvas.
+
+| option | default | meaning |
+|---|---|---|
+| `scale` | `max(2, dpr)` | image pixels per CSS pixel. It is lowered when needed so the image stays within `LIMITS.maxPixels` and 16,384 px per side. |
+| `background` | the palette's `bg` | any CSS color, or `false` (or `'transparent'`) for a transparent image |
+| `packets` | `false` | `true` also draws the packets in flight; by default you get the diagram only |
+
+```js
+// a 3x image with the diagram's own background, for example to upload
+diagram.toPNG({ scale: 3 }).then((blob) => fetch('/upload', { method: 'POST', body: blob }));
+
+// straight to a file, transparent
+diagram.download('checkout-flow', { background: false });
+```
 
 ## Icons
 
@@ -270,7 +294,14 @@ Borders, padding and margins belong to your page.
 ## Performance
 
 - **Static layer cache.** The grid, zones, edges, blocks, flags and labels are drawn once into an offscreen canvas. Each frame copies that image and draws only the moving packets and arrival marks. The cache is redrawn only when the size, theme, hover, selection or scenario changes.
-- **30 fps cap.** `requestAnimationFrame` runs, but frames closer than about 33 ms apart are skipped.
+- **Frame rate.** Packets move by elapsed time, so their speed never depends on the frame rate. By default every
+  display frame is drawn (60, 120, 144 Hz …). The loop measures the work of each frame and the display frames it
+  misses: when a frame takes more than half the display interval, or more than 1 in 5 display frames is missed, for
+  two seconds in a row, it drops to 30 fps. It goes back up after 4 s of cheap frames, and waits twice as long after
+  each return, so it does not flap. Phones (coarse pointer and a screen under 600 px on its short side) stay at 30 fps.
+  `maxFps` fixes a cap instead. A cap counts whole display frames, so the cadence is even (every 2nd frame on 60 Hz,
+  every 5th on 144 Hz), and the trail behind a packet is measured along its path, so it looks the same at any rate.
+- **Nothing moving, nothing drawn.** When no packet or arrival mark is on screen, frames are not redrawn.
 - **Idle nap.** After 18 s with no pointer input or scenario change, packets are cleared and the loop stops. The next hover, click, touch, scroll back into view or tab focus wakes it.
 - **Off-screen pause.** An `IntersectionObserver` stops drawing while the canvas is out of view, and `visibilitychange` stops it in background tabs.
 - **Reduced motion.** Under `prefers-reduced-motion: reduce` (or `still: true`), nothing animates. Scenario paths are still highlighted with arrows.
@@ -297,8 +328,10 @@ Any current evergreen browser with Canvas 2D (`ellipse`, `arcTo`), `MutationObse
 node --test
 ```
 
-The tests have no dependencies. They cover `validate`, `iconOf`, the canvas size limit and loading as a classic
-script or a CommonJS module. `test/min.test.js` runs the whole suite again against `vanilla-arch.min.js`
+The tests have no dependencies. They cover `validate`, `iconOf`, the canvas size limit, loading as a classic
+script or a CommonJS module, frame pacing with a fake clock (60 and 144 Hz, caps, stepping down and back up, the
+trail), and `create()` in a small fake browser (`test/helpers/fakedom.js`: the animation loop, hover, the flow
+highlight, `toPNG()` and `download()`). `test/min.test.js` runs the whole suite again against `vanilla-arch.min.js`
 (`VANILLA_ARCH_MIN=1 node --test` does only that) and, when a vanilla-kit checkout is next to this repository
 (or `VANILLA_KIT` points to one), checks that the `.min.js` is up to date. See [CHANGELOG.md](CHANGELOG.md).
 

@@ -1,7 +1,7 @@
-/*! vanilla-arch 0.1.2 | MIT License | (c) 2026 FEABE */
+/*! vanilla-arch 0.1.3 | MIT License | (c) 2026 FEABE */
 /* Isometric architecture diagrams drawn with Canvas 2D. No dependencies, no build step.
  *
- *   VanillaArch.create(host, data, opts) -> { setScenario(id), select(id), toDataURL(), destroy() }
+ *   VanillaArch.create(host, data, opts) -> { setScenario(id), select(id), toDataURL(), toPNG(o), download(name, o), destroy() }
  *   VanillaArch.validate(data)           -> [problem, ...]   (pure, works in Node)
  *   VanillaArch.iconOf(node, rules?)     -> icon name        (pure, works in Node)
  *
@@ -16,8 +16,10 @@
  *   - A scenario sends packets along its flows (back: true returns along the same path, kind 'block' stops with an x).
  *   - prefers-reduced-motion (or opts.still) draws the paths without moving packets.
  *   - Colors: opts.palette > CSS custom properties (<tokenPrefix>bg, ...) when they are defined > built-in LIGHT / DARK.
- *   - Drawing stops while the canvas is off screen or the tab is hidden, runs at most 30 frames per second,
- *     and naps after 18 s without input.
+ *   - Drawing stops while the canvas is off screen or the tab is hidden, and naps after 18 s without input.
+ *     It follows the display's refresh rate (motion follows elapsed time, so speed never depends on the rate) and
+ *     drops to 30 frames per second when frames run slow or on small touch screens; opts.maxFps fixes a cap.
+ *   - While a packet travels, its edge glows faintly (opts.flowHighlight: false turns that off).
  *   - Hover shows a tooltip, click (or tap) calls opts.onSelect(node). */
 (function (root, factory) {
   var api = factory(root);
@@ -26,7 +28,7 @@
 })(typeof window !== 'undefined' ? window : null, function (root) {
   'use strict';
 
-  var VERSION = '0.1.2';
+  var VERSION = '0.1.3';
   var SPEED = 0.30;            // packet speed, px / ms
   var ICON = 24;               // icon design size (px); scaled when drawn
   var DEFAULT_FONT = 'ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace';
@@ -62,6 +64,115 @@
       while (dpr > 1 && Math.round(s[0] * dpr) * Math.round(s[1] * dpr) > LIMITS.maxPixels) dpr = Math.round(dpr * 1000 - 1) / 1000;
     }
     return { U: U, CW: s[0], H: s[1], dpr: dpr, scaled: U < FIT.umin };
+  }
+
+  // Scale (backing px per CSS px) of an exported image of w x h CSS px: the wanted scale (default 2), lowered until
+  // the image fits LIMITS.maxPixels and twice LIMITS.maxSide per side (export only, never shown on the page).
+  function exportScale(w, h, want) {
+    w = isFinite(w) && w > 0 ? w : 1; h = isFinite(h) && h > 0 ? h : 1;
+    var s = isFinite(want) && want > 0 ? want : 2, side = LIMITS.maxSide * 2;
+    s = Math.min(s, side / w, side / h, Math.sqrt(LIMITS.maxPixels / (w * h)));
+    s = Math.floor(s * 1000) / 1000;
+    while (s > 0.001 && (Math.round(w * s) * Math.round(h * s) > LIMITS.maxPixels || Math.round(w * s) > side || Math.round(h * s) > side)) s = Math.round(s * 1000 - 1) / 1000;
+    return Math.max(0.001, s);
+  }
+
+  //════════════ motion (pure) ════════════
+  // Point at distance d along a route { pts, segs, len } (screen px)
+  function posAt(r, d) {
+    for (var i = 0; i < r.segs.length; i++) {
+      if (d <= r.segs[i] || i === r.segs.length - 1) {
+        var t = r.segs[i] ? Math.min(1, d / r.segs[i]) : 1, p = r.pts[i], q = r.pts[i + 1];
+        return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+      }
+      d -= r.segs[i];
+    }
+    return r.pts[r.pts.length - 1];
+  }
+  // Packet trail: TRAIL.n dots behind the packet, one per TRAIL.ms of travel (what 0.1.2 drew at 30 fps). It is
+  // measured along the path, not taken from past frames, so it looks the same at 30, 60 or 144 frames per second.
+  // segs: the packet's hops [{ c: route, len }], i: current hop, d: distance into it. Oldest dot first; it reaches
+  // back into earlier hops and stops at the start of the path.
+  var TRAIL = { n: 9, ms: 1000 / 30 };
+  function trailAt(segs, i, d) {
+    var out = [], gap = TRAIL.ms * SPEED;
+    if (!segs || !segs[i]) return out;
+    d = Math.min(segs[i].len, d);
+    for (var k = TRAIL.n; k >= 1; k--) {
+      var j = i, b = d - k * gap;
+      while (b < 0 && j > 0) { j--; b += segs[j].len; }
+      if (b >= 0) out.push(posAt(segs[j].c, b));
+    }
+    return out;
+  }
+
+  //════════════ frame pacing (pure) ════════════
+  // Given each requestAnimationFrame timestamp, says whether to draw and how many ms passed since the last drawn
+  // frame (-1: skip this display frame). Motion follows elapsed time, so the rate changes smoothness, never speed.
+  //   default   every display frame (60, 120, 144 Hz ...). When frames run slow for PACE.slowWins windows in a row
+  //             (the work of a frame takes more than PACE.enter of the display interval, or more than PACE.miss of
+  //             the display frames are missed) it drops to PACE.low fps. It goes back up after PACE.recover windows
+  //             of cheap drawn frames, and waits twice as long after each return (so it cannot flap).
+  //   o.maxFps  a number: never more than that, fixed (no automatic changes).
+  //   o.low     start at PACE.low fps and stay there (small touch screens).
+  // A cap is kept in whole display frames (an accumulator counts them, a late frame counts as two), so the cadence
+  // is even: 30 fps on 60 Hz = every 2nd frame, on 120 Hz every 4th, on 144 Hz every 5th (28.8 fps).
+  var PACE = { low: 30, window: 1000, slowWins: 2, recover: 4, maxRecover: 64, enter: 0.5, exit: 0.3, miss: 0.2, gap: 250, maxDt: 64 };
+  function pacer(o) {
+    o = o || {};
+    var fixed = isNum(o.maxFps) && o.maxFps > 0 ? o.maxFps : 0;
+    var auto = !fixed && !o.low;
+    var cap = fixed || (o.low ? PACE.low : 0);   // frames per second; 0 = every display frame
+    var vsync = 1000 / 60, ring = [], at = 0;    // display interval, from the last 15 callback intervals (see sample)
+    var prev = 0, lastDraw = 0, count = 0;
+    var win = { t: 0, n: 0, cost: 0, shown: 0, missed: 0 }, slow = 0, fast = 0, recover = PACE.recover;
+    // display frames per drawn frame: the cap's interval in display frames, rounded up (5 % slack for measuring)
+    function step() { return cap ? Math.max(1, Math.ceil(1000 / cap / vsync * 0.95)) : 1; }
+    function clearWin() { win.t = win.n = win.cost = win.shown = win.missed = 0; }
+    function sample(d) {
+      if (ring.length < 15) ring.push(d); else ring[at] = d;
+      at = (at + 1) % 15;
+      if (ring.length < 5 || at % 5) return;   // refreshed every 5 frames
+      // mean of the intervals that are not missed frames (not over 1.7x the lower quartile): timestamp jitter
+      // cancels out in a mean of consecutive intervals, and frequent misses do not move it
+      var s = ring.slice().sort(function (a, b) { return a - b; }), q = s[s.length >> 2] * 1.7, n = 0, sum = 0;
+      while (n < s.length && s[n] <= q) sum += s[n++];
+      vsync = sum / n;
+    }
+    function frame(now) {
+      var d = now - prev;
+      if (!prev || d < 0 || d > PACE.gap) { prev = lastDraw = now; count = 0; clearWin(); return 0; }   // (re)start: draw, nothing moves
+      if (d === 0) return -1;
+      prev = now;
+      sample(d);
+      var k = Math.max(1, Math.round(d / vsync));   // display frames since the last callback
+      if (auto) { win.t += d; win.shown += k; win.missed += k - 1; }
+      count += k;
+      var s = step();
+      if (count < s) return -1;
+      count = Math.min(count - s, s - 1);
+      var dt = now - lastDraw; lastDraw = now;
+      return Math.min(dt, cap && 1500 / cap > PACE.maxDt ? 1500 / cap : PACE.maxDt);
+    }
+    // ms of work spent on the frame just drawn (update + draw)
+    function cost(ms) {
+      if (!auto) return;
+      win.n++; win.cost += ms;
+      if (win.t < PACE.window || win.n < 10) return;
+      var avg = win.cost / win.n, missed = win.missed / Math.max(1, win.shown);
+      if (!cap) {
+        if (avg > PACE.enter * vsync || missed > PACE.miss) { if (++slow >= PACE.slowWins) { cap = PACE.low; slow = fast = 0; count = 0; } }
+        else slow = 0;
+      } else if (avg < PACE.exit * vsync && missed < PACE.miss / 2) {
+        if (++fast >= recover) { cap = 0; slow = fast = 0; recover = Math.min(PACE.maxRecover, recover * 2); }
+      } else fast = 0;
+      clearWin();
+    }
+    return {
+      frame: frame, cost: cost,
+      reset: function () { prev = 0; },   // the loop stopped: the next frame starts over (timing only; the cap stays)
+      state: function () { return { fps: cap, auto: auto, vsync: vsync, step: step() }; }
+    };
   }
 
   // Icon names the renderer can draw. Anything else falls back to a plain rounded square.
@@ -222,7 +333,7 @@
     var byId = Object.create(null), NODES = [], edges = [], C = {}, FONT = DEFAULT_FONT;
     var W = 0, H = 0, dpr = 1;
     var hover = null, selected = null, scn = null, sflows = [], flows = [], packets = [], bursts = [];
-    var raf = 0, last = 0, visible = true, destroyed = false, tip = null;
+    var raf = 0, visible = true, destroyed = false, tip = null;
 
     // Sanitized copies: create() draws what it can and skips the rest (validate() explains what was skipped).
     // Nodes need an id (first one wins); x / y / s / stack fall back to safe values; label defaults to the id.
@@ -302,6 +413,7 @@
         if (pal[k] != null) v = cssColor(pal[k]) || v;           // opts.palette wins
         C[k] = v;
       });
+      C.dark = lum(C.bg) < 0.5;
       themeGen++;   // forces the cached static layer to redraw
       if (opts.font) FONT = opts.font;
       else if (PREFIX && defined(PREFIX + 'mono')) { probe.style.fontFamily = 'var(' + PREFIX + 'mono)'; FONT = getComputedStyle(probe).fontFamily || DEFAULT_FONT; }
@@ -316,17 +428,7 @@
       host.style.setProperty('--va-ui-font', FONT);
     }
 
-    //──────────── edge helpers (stroke · arrow · point along a route) ────────────
-    function posAt(r, d) {
-      for (var i = 0; i < r.segs.length; i++) {
-        if (d <= r.segs[i] || i === r.segs.length - 1) {
-          var t = r.segs[i] ? Math.min(1, d / r.segs[i]) : 1, p = r.pts[i], q = r.pts[i + 1];
-          return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
-        }
-        d -= r.segs[i];
-      }
-      return r.pts[r.pts.length - 1];
-    }
+    //──────────── edge helpers (stroke · arrow; posAt is above) ────────────
     function strokePath(r) {
       ctx.beginPath(); ctx.moveTo(r.pts[0][0], r.pts[0][1]);
       for (var i = 1; i < r.pts.length - 1; i++) ctx.arcTo(r.pts[i][0], r.pts[i][1], r.pts[i + 1][0], r.pts[i + 1][1], 6);
@@ -370,8 +472,11 @@
     }
     function spawn(path, kind, then) {
       var segs = [];
-      for (var i = 1; i < path.length; i++) { var r = routeFor(path[i - 1], path[i]); segs.push({ c: r, len: r.len }); }
-      packets.push({ segs: segs, i: 0, d: 0, kind: kind, then: then, trail: [] });
+      for (var i = 1; i < path.length; i++) {
+        var a = String(path[i - 1]), b = String(path[i]), r = routeFor(path[i - 1], path[i]);
+        segs.push({ c: r, len: r.len, key: a < b ? a + '\n' + b : b + '\n' + a });   // key: the edge, either direction
+      }
+      packets.push({ segs: segs, i: 0, d: 0, kind: kind, then: then });
     }
     function trip(f) {
       var kind = f.kind, path = f.path.slice();
@@ -717,10 +822,32 @@
         try { isoStatic(); } finally { ctx = main; }
         stillKey = key;
       }
-      ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(still, 0, 0);
-      ctx.restore();
+      ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.restore();
+      isoGlow(false);   // under the static layer: blocks and labels cover it like they cover the edge itself
+      ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(still, 0, 0); ctx.restore();
       isoMoving();
+    }
+    // Flow highlight: the edge a packet is travelling on glows faintly in the flow's color, once per edge however
+    // many packets share it. under: draw beneath what is already there (used when exporting).
+    function isoGlow(under) {
+      if (opts.flowHighlight === false || !packets.length) return;
+      var best = Object.create(null), keys = [];
+      for (var i = 0; i < packets.length; i++) {
+        var p = packets[i], s = p.segs[p.i];
+        if (!s) continue;
+        var k = Math.min(1, p.d / 24);   // fades in over the first 24 px (80 ms) of the hop
+        if (!(s.key in best)) { keys.push(s.key); best[s.key] = { s: s, k: k, kind: p.kind }; }
+        else if (k > best[s.key].k) best[s.key].k = k;
+      }
+      ctx.save();
+      if (under) ctx.globalCompositeOperation = 'destination-over';
+      ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      keys.forEach(function (key) {
+        var g = best[key];
+        ctx.strokeStyle = alpha(C.kind[g.kind] || C.accent, (C.dark ? 0.3 : 0.2) * g.k);
+        strokePath(g.s.c);
+      });
+      ctx.restore();
     }
     function isoStatic() {
       ctx.clearRect(0, 0, CW, H);
@@ -817,9 +944,9 @@
     // Moving layer: packets (above blocks and labels) and arrival marks
     function isoMoving() {
       packets.forEach(function (p) {
-        var col = C.kind[p.kind] || C.accent;
-        for (var j = 0; j < p.trail.length; j++) {
-          var t = p.trail[j], a2 = (j + 1) / (p.trail.length + 1);
+        var col = C.kind[p.kind] || C.accent, trail = trailAt(p.segs, p.i, p.d);
+        for (var j = 0; j < trail.length; j++) {
+          var t = trail[j], a2 = (j + 1) / (trail.length + 1);
           ctx.fillStyle = alpha(col, a2 * 0.45); ctx.beginPath(); ctx.arc(t[0], t[1], 1.4 + a2 * 2, 0, Math.PI * 2); ctx.fill();
         }
         var s = p.segs[p.i]; if (!s) return;
@@ -896,14 +1023,18 @@
     function draw(now) { isoDraw(now); }
 
     //──────────── animation ────────────
-    // At most 30 frames per second. After IDLE ms without input or scenario change, packets are cleared and the
-    // loop stops (battery, low-end phones). Hover, click, touch, coming back into view, returning to the tab or
-    // picking a scenario wakes it up again.
-    var FRAME = 1000 / 30, IDLE = 18000, lastWake = performance.now(), napping = false;
+    // Frame rate: see pacer() (display rate by default, 30 fps on small touch screens or when frames run slow,
+    // opts.maxFps fixes a cap). After IDLE ms without input or scenario change, packets are cleared and the loop
+    // stops (battery, low-end phones). Hover, click, touch, coming back into view, returning to the tab or picking
+    // a scenario wakes it up again.
+    var IDLE = 18000, lastWake = performance.now(), napping = false, moved = false;
+    var small = !!(root.matchMedia && root.matchMedia('(pointer: coarse)').matches && root.screen && Math.min(root.screen.width, root.screen.height) < 600);
+    var pace = pacer({ maxFps: opts.maxFps, low: small });
     function wake() {
       lastWake = performance.now();
       if (napping) { napping = false; if (scn) setScenario(scn.id); }   // restart the flow timing from scratch
-      last = 0; schedule();
+      if (!raf) pace.reset();   // only when the loop had stopped: a running loop keeps its timing (no stall on hover)
+      schedule();
     }
     // repeat interval of a flow: 1800 ms by default; nonsense values (<= 0, strings) must not spawn a packet every frame
     function every(f) { var e = +f.every; return e > 0 ? Math.max(50, e) : 1800; }
@@ -911,19 +1042,21 @@
       raf = 0;
       if (destroyed) return;
       if (now - lastWake > IDLE) { napping = true; packets = []; bursts = []; draw(now); return; }
-      if (last && now - last < FRAME - 2) { schedule(); return; }
-      var dt = Math.min(64, now - (last || now)); last = now;
+      var dt = pace.frame(now);
+      if (dt < 0) { schedule(); return; }
+      var t0 = performance.now();
       flows.forEach(function (fl) { if (now >= fl.next) { trip(fl.f); fl.next = now + every(fl.f); } });
       for (var i = packets.length - 1; i >= 0; i--) {
         var p = packets[i], s = p.segs[p.i];
         if (!s) { packets.splice(i, 1); continue; }
-        var pos = posAt(s.c, Math.min(s.len, p.d));
-        p.trail.push(pos); if (p.trail.length > 9) p.trail.shift();
         p.d += dt * SPEED;
         if (p.d >= s.len) { p.d -= s.len; p.i++; if (p.i >= p.segs.length) { packets.splice(i, 1); if (p.then) p.then(); } }
       }
       for (var j = bursts.length - 1; j >= 0; j--) { bursts[j].t += dt; if (bursts[j].t > 650) bursts.splice(j, 1); }
-      draw(now);
+      // nothing moving (and nothing left to clear from the last frame): the picture is unchanged, skip the copy
+      var moving = packets.length > 0 || bursts.length > 0;
+      if (moving || moved) { draw(now); pace.cost(performance.now() - t0); }
+      moved = moving;
       schedule();
     }
     function schedule() { if (!raf && !reduce && visible && !document.hidden && !destroyed) raf = requestAnimationFrame(tick); }
@@ -985,11 +1118,55 @@
 
     readTheme(); layout(); draw(performance.now());
 
+    // PNG export: the picture drawn once more, the way still mode draws it, into a temporary canvas at o.scale
+    // (default max(2, dpr), lowered to fit LIMITS). o.background: a CSS color, false for transparent; default the
+    // palette's bg. o.packets: true adds the packets in flight (default: the diagram only). -> Promise<Blob>
+    function toPNG(o) {
+      o = o || {};
+      if (destroyed) return Promise.reject(new Error('VanillaArch: toPNG after destroy()'));
+      var s = exportScale(CW, H, o.scale == null ? Math.max(2, dpr) : +o.scale);
+      var bg = o.background === undefined || o.background === true ? C.bg : o.background && o.background !== 'transparent' ? cssColor(o.background) || C.bg : null;
+      var c = document.createElement('canvas'), main = ctx;
+      c.width = Math.round(CW * s); c.height = Math.round(H * s);
+      // kept in the document (hidden) only while drawing, so font fallback matches the visible canvas (lang)
+      c.style.display = 'none'; c.setAttribute('aria-hidden', 'true'); host.appendChild(c);
+      try {
+        ctx = c.getContext('2d');
+        ctx.setTransform(s, 0, 0, s, 0, 0);
+        isoStatic();
+        if (o.packets) { isoGlow(true); isoMoving(); }
+        if (bg) {
+          ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalCompositeOperation = 'destination-over';
+          ctx.fillStyle = bg; ctx.fillRect(0, 0, c.width, c.height); ctx.restore();
+        }
+      } catch (e) {
+        return Promise.reject(e);
+      } finally {
+        ctx = main;
+        if (c.parentNode) c.parentNode.removeChild(c);
+      }
+      return new Promise(function (resolve, reject) {
+        c.toBlob(function (blob) { if (blob) resolve(blob); else reject(new Error('VanillaArch: the browser could not encode the PNG')); }, 'image/png');
+      });
+    }
+    // toPNG() saved as a file (".png" is added when the name does not end with it) -> Promise<Blob>
+    function download(name, o) {
+      var file = String(name || 'architecture'); if (!/\.png$/i.test(file)) file += '.png';
+      return toPNG(o).then(function (blob) {
+        var a = document.createElement('a'), url = root.URL.createObjectURL(blob);
+        a.href = url; a.download = file; a.click();
+        setTimeout(function () { root.URL.revokeObjectURL(url); }, 1000);
+        return blob;
+      });
+    }
+
     return {
       setScenario: function (id) { napping = false; setScenario(id); wake(); },
       select: function (id) { select(id); wake(); },
       // Current picture: { url, width, height, canvas } (width / height in CSS px)
       toDataURL: function () { draw(performance.now()); return { url: canvas.toDataURL('image/png'), width: CW, height: H, canvas: canvas }; },
+      toPNG: toPNG,
+      download: download,
       destroy: function () {
         if (destroyed) return;
         destroyed = true; if (raf) cancelAnimationFrame(raf); if (roFrame) cancelAnimationFrame(roFrame);
@@ -1014,6 +1191,8 @@
     version: VERSION, create: create, validate: validate, iconOf: iconOf,
     ICONS: ICONS.slice(), ICON_RULES: ICON_RULES.slice(), FLOW_KINDS: FLOW_KINDS.slice(),
     LIGHT: Object.freeze(LIGHT), DARK: Object.freeze(DARK),
-    LIMITS: LIMITS, _fitCanvas: fitCanvas   // _fitCanvas: internal, exposed for tests
+    LIMITS: LIMITS,
+    // internal, exposed for tests
+    _fitCanvas: fitCanvas, _exportScale: exportScale, _pacer: pacer, _trail: trailAt
   };
 });
